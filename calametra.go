@@ -9,6 +9,8 @@
 package calametra
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
@@ -17,7 +19,7 @@ import (
 )
 
 // Version is the semantic version of the Calametra Go SDK, kept in lockstep across all SDKs.
-const Version = "0.3.2"
+const Version = "0.4.0"
 
 const (
 	LeafFinish          uint64 = 0xca50
@@ -27,6 +29,13 @@ const (
 	LeafAssertReachable uint64 = 0xca55
 	LeafRandU64         uint64 = 0xca56
 	LeafMetric          uint64 = 0xca57
+	LeafGuide           uint64 = 0xca5a
+	LeafCorrelate       uint64 = 0xca5b
+
+	GuideDirMaxU64 uint8 = 0
+	GuideDirMinU64 uint8 = 1
+	GuideDirMaxI64 uint8 = 2
+	GuideDirMinI64 uint8 = 3
 
 	fnv1a32OffsetBasis uint32 = 0x811c9dc5
 	fnv1a32Prime       uint32 = 0x01000193
@@ -131,10 +140,29 @@ func localRandU64() uint64 {
 	return z ^ (z >> 31)
 }
 
+func osRandU64() uint64 {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return binary.LittleEndian.Uint64(buf[:])
+	}
+	return localRandU64()
+}
+
+// SDKPresent reports whether the Calametra hypervisor VMCALL transport is active.
+func SDKPresent() bool {
+	if useLocalStub() {
+		return true
+	}
+	return nativeSDKPresent()
+}
+
 // SetupComplete signals post-boot/post-quorum setup completion to the Calametra barrier snapshot.
 func SetupComplete(flags uint64) {
 	if useLocalStub() {
 		localSetup.Add(1)
+		return
+	}
+	if !nativeSDKPresent() {
 		return
 	}
 	_ = vmcall3(LeafSetupComplete, flags, 0, 0)
@@ -154,7 +182,21 @@ func AssertAlways(id uint32, cond bool, detail uint64) bool {
 		}
 		return cond
 	}
+	if !nativeSDKPresent() {
+		return cond
+	}
 	return vmcall3(LeafAssertAlways, uint64(id), c, detail) == 0
+}
+
+// AssertAlwaysOrUnreachable evaluates an invariant that must hold whenever reached,
+// without failing as UNREACHED when the branch is never entered.
+func AssertAlwaysOrUnreachable(id uint32, cond bool, detail uint64) bool {
+	return AssertAlways(id, cond, detail)
+}
+
+// AssertUnreachable asserts that this code path must never be reached.
+func AssertUnreachable(id uint32, detail uint64) {
+	_ = AssertAlways(id, false, detail)
 }
 
 // AssertSometimes records an anti-vacuity property expected to be true in at least one branch.
@@ -170,6 +212,9 @@ func AssertSometimes(id uint32, cond bool, detail uint64) {
 		}
 		return
 	}
+	if !nativeSDKPresent() {
+		return
+	}
 	_ = vmcall3(LeafAssertSometimes, uint64(id), c, detail)
 }
 
@@ -177,6 +222,9 @@ func AssertSometimes(id uint32, cond bool, detail uint64) {
 func AssertReachable(id uint32, detail uint64) {
 	if useLocalStub() {
 		localReachable.Add(1)
+		return
+	}
+	if !nativeSDKPresent() {
 		return
 	}
 	_ = vmcall3(LeafAssertReachable, uint64(id), detail, 0)
@@ -187,6 +235,9 @@ func RandU64() uint64 {
 	if useLocalStub() {
 		return localRandU64()
 	}
+	if !nativeSDKPresent() {
+		return osRandU64()
+	}
 	return vmcall3(LeafRandU64, 0, 0, 0)
 }
 
@@ -196,7 +247,38 @@ func Metric(id uint32, value uint64) {
 		localMetrics.Add(1)
 		return
 	}
+	if !nativeSDKPresent() {
+		return
+	}
 	_ = vmcall3(LeafMetric, uint64(id), value, 0)
+}
+
+// Guide records a numeric guidance sample (dir in GuideDirMaxU64..=GuideDirMinI64).
+func Guide(id uint32, value uint64, dir uint8) {
+	if useLocalStub() || !nativeSDKPresent() {
+		return
+	}
+	_ = vmcall3(LeafGuide, uint64(id), value, uint64(dir))
+}
+
+// GuideMaximize reports an unsigned u64 value to maximize in guided exploration.
+func GuideMaximize(id uint32, value uint64) { Guide(id, value, GuideDirMaxU64) }
+
+// GuideMinimize reports an unsigned u64 value to minimize in guided exploration.
+func GuideMinimize(id uint32, value uint64) { Guide(id, value, GuideDirMinU64) }
+
+// GuideMaximizeI64 reports a signed i64 value to maximize in guided exploration.
+func GuideMaximizeI64(id uint32, value int64) { Guide(id, uint64(value), GuideDirMaxI64) }
+
+// GuideMinimizeI64 reports a signed i64 value to minimize in guided exploration.
+func GuideMinimizeI64(id uint32, value int64) { Guide(id, uint64(value), GuideDirMinI64) }
+
+// Correlate emits a cross-domain causal correlation event linking MCU, bus, WASM, and Linux domains.
+func Correlate(spanID uint64, stage uint32, detail uint64) {
+	if useLocalStub() || !nativeSDKPresent() {
+		return
+	}
+	_ = vmcall3(LeafCorrelate, spanID, uint64(stage), detail)
 }
 
 // Finish signals clean completion (status == 0) or fail-closed exit (status != 0).
@@ -206,15 +288,18 @@ func Finish(status uint64) {
 		localFinishes.Add(1)
 		return
 	}
+	if !nativeSDKPresent() {
+		return
+	}
 	vmcallFinish(status)
 }
 
 func validateCatalogKind(kind string) {
 	switch kind {
-	case "always", "sometimes", "reachable", "metric":
+	case "always", "always_or_unreachable", "unreachable", "sometimes", "reachable", "metric":
 		return
 	default:
-		panic(fmt.Sprintf("calametra: invalid catalog kind %q (expected always|sometimes|reachable|metric)", kind))
+		panic(fmt.Sprintf("calametra: invalid catalog kind %q (expected always|always_or_unreachable|unreachable|sometimes|reachable|metric)", kind))
 	}
 }
 
@@ -259,6 +344,18 @@ func CatalogID(kind string, name string) uint32 {
 // Panics on invalid name in both guest and local-stub modes.
 func AssertAlwaysNamed(name string, cond bool, detail uint64) bool {
 	return AssertAlways(CatalogID("always", name), cond, detail)
+}
+
+// AssertAlwaysOrUnreachableNamed evaluates a string-named invariant that must hold whenever reached.
+// Panics on invalid name in both guest and local-stub modes.
+func AssertAlwaysOrUnreachableNamed(name string, cond bool, detail uint64) bool {
+	return AssertAlwaysOrUnreachable(CatalogID("always_or_unreachable", name), cond, detail)
+}
+
+// AssertUnreachableNamed asserts that a string-named code path must never be reached.
+// Panics on invalid name in both guest and local-stub modes.
+func AssertUnreachableNamed(name string, detail uint64) {
+	AssertUnreachable(CatalogID("unreachable", name), detail)
 }
 
 // AssertSometimesNamed records a string-named anti-vacuity property expected to hold in at least one branch.

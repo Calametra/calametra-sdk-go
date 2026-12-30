@@ -241,3 +241,32 @@ func TestNamedWrappersPanicBeforeTransportInBothModes(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeAutoNoOpOutsideVMX(t *testing.T) {
+	if forceLocalStub {
+		t.Skip("built with -tags calametra_local")
+	}
+	t.Setenv("CALAMETRA_SDK_LOCAL_STUB", "0")
+	ResetLocalStubForTesting()
+	t.Cleanup(ResetLocalStubForTesting)
+
+	if SDKPresent() {
+		t.Fatalf("expected SDKPresent() == false on native host outside Calametra VMX")
+	}
+	SetupComplete(0)
+	r1 := RandU64()
+	r2 := RandU64()
+	if r1 == 0 || r2 == 0 || r1 == r2 {
+		t.Fatalf("expected distinct non-zero OS RNG draws outside VMX, got r1=%d r2=%d", r1, r2)
+	}
+	if !AssertAlways(1, true, 0) {
+		t.Fatalf("AssertAlways(true) should return true")
+	}
+	if AssertAlways(1, false, 0) {
+		t.Fatalf("AssertAlways(false) should return false")
+	}
+	AssertSometimes(2, true, 0)
+	AssertReachable(3, 0)
+	Metric(4, 42)
+	Finish(1) // Must NOT exit or SIGILL outside VMX.
+}

@@ -4,6 +4,17 @@
 
 #include "textflag.h"
 
+// func cpuidRegs(leaf uint32) (eax, ebx, ecx, edx uint32)
+TEXT ·cpuidRegs(SB), NOSPLIT, $0-24
+	MOVL leaf+0(FP), AX
+	XORL CX, CX
+	CPUID
+	MOVL AX, eax+8(FP)
+	MOVL BX, ebx+12(FP)
+	MOVL CX, ecx+16(FP)
+	MOVL DX, edx+20(FP)
+	RET
+
 // func vmcall3(leaf, arg1, arg2, arg3 uint64) uint64
 // ABI0 (default for Go assembly): arguments and return value live on the stack;
 // NOSPLIT skips the stack-growth check for this zero-frame leaf hypercall.
